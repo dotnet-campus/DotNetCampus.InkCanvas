@@ -201,7 +201,7 @@ public sealed partial class InkBeautifier
     }
 
     // 没有新采样的 Up 仍需从预览末端完成到最后已接受点。
-    private static void AppendBezierSamples(StrokeState stroke, bool completesStroke, bool hasNewPoint)
+    private void AppendBezierSamples(StrokeState stroke, bool completesStroke, bool hasNewPoint)
     {
         int count = stroke.RawPoints.Count;
         if (count < 3)
@@ -209,9 +209,24 @@ public sealed partial class InkBeautifier
             return;
         }
 
-        RawPoint p0 = stroke.Samples.Count == 0 ? stroke.RawPoints[0] : stroke.Samples[^1];
         RawPoint p1 = hasNewPoint ? stroke.RawPoints[^2] : stroke.RawPoints[^1];
         RawPoint p2 = stroke.RawPoints[^1];
+        // 窄笔画的贝塞尔切角会远超笔宽，使原始点漏出笔迹带形成杂点；
+        // 此时从预览末端经 p1 到最新原始点做两段线性插值，保证中心线连续且经过每个原始点。
+        if (p1.HalfWidth / Options.MaximumWidth < 0.4)
+        {
+            RawPoint start = stroke.Samples.Count == 0 ? stroke.RawPoints[0] : stroke.Samples[^1];
+            if (stroke.Samples.Count == 0)
+            {
+                stroke.Samples.Add(start);
+            }
+
+            AppendLinearSamples(stroke, start, p1);
+            AppendLinearSamples(stroke, p1, p2);
+            return;
+        }
+
+        RawPoint p0 = stroke.Samples.Count == 0 ? stroke.RawPoints[0] : stroke.Samples[^1];
         int interpolationTimes = p1.DistanceFrom(stroke.RawPoints[^3]) switch
         {
             < 10 => 4,
@@ -242,6 +257,46 @@ public sealed partial class InkBeautifier
                 p1.Timestamp,
                 p1.RawSpeed,
                 p1.SmoothSpeed,
+                halfWidth,
+                halfWidth
+            );
+            if (stroke.Samples.Count == 0 || sample.DistanceFrom(stroke.Samples[^1]) > 0.01)
+            {
+                stroke.Samples.Add(sample);
+            }
+        }
+    }
+
+    private static void AppendLinearSamples(StrokeState stroke, RawPoint from, RawPoint to)
+    {
+        double distance = from.DistanceFrom(to);
+        if (distance <= 0.01)
+        {
+            return;
+        }
+
+        int interpolationTimes = distance switch
+        {
+            < 10 => 4,
+            < 20 => 5,
+            < 40 => 6,
+            < 60 => 8,
+            _ => 10
+        };
+        for (int index = 1; index <= interpolationTimes; index++)
+        {
+            double t = (double)index / interpolationTimes;
+            double halfWidth = from.HalfWidth + ((to.HalfWidth - from.HalfWidth) * t);
+            var sample = new RawPoint
+            (
+                new InkPoint2D
+                (
+                    from.Position.X + ((to.Position.X - from.Position.X) * t),
+                    from.Position.Y + ((to.Position.Y - from.Position.Y) * t)
+                ),
+                to.Timestamp,
+                to.RawSpeed,
+                to.SmoothSpeed,
                 halfWidth,
                 halfWidth
             );
