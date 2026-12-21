@@ -36,18 +36,7 @@ public sealed partial class InkBeautifier
                 return true;
             }
 
-            if (elapsed > 20)
-            {
-                return false;
-            }
-
-            RawPoint previous = stroke.RawPoints[^2];
-            position = new InkPoint2D
-            (
-                last.Position.X + (0.6 * (last.Position.X - previous.Position.X)),
-                last.Position.Y + (0.6 * (last.Position.Y - previous.Position.Y))
-            );
-            distance = last.DistanceFrom(previous);
+            return elapsed is > 0 and <= 20;
         }
 
         bool isTail = IsTail(stroke.NarrowPointCount, last.Position, position, isUp);
@@ -200,114 +189,142 @@ public sealed partial class InkBeautifier
         return narrowPointCount >= 3 || (isUpwardDirection && narrowPointCount >= 2);
     }
 
-    // 没有新采样的 Up 仍需从预览末端完成到最后已接受点。
-    private void AppendBezierSamples(StrokeState stroke, bool completesStroke, bool hasNewPoint)
+    private static void AppendStableSplineSamples(StrokeState stroke)
     {
         int count = stroke.RawPoints.Count;
-        if (count < 3)
+        if (count == 2)
         {
-            return;
+            stroke.Samples.Add(stroke.RawPoints[0]);
         }
-
-        RawPoint p1 = hasNewPoint ? stroke.RawPoints[^2] : stroke.RawPoints[^1];
-        RawPoint p2 = stroke.RawPoints[^1];
-        // 窄笔画的贝塞尔切角会远超笔宽，使原始点漏出笔迹带形成杂点；
-        // 此时从预览末端经 p1 到最新原始点做两段线性插值，保证中心线连续且经过每个原始点。
-        if (p1.HalfWidth / Options.MaximumWidth < 0.4)
+        else if (count >= 4)
         {
-            RawPoint start = stroke.Samples.Count == 0 ? stroke.RawPoints[0] : stroke.Samples[^1];
-            if (stroke.Samples.Count == 0)
-            {
-                stroke.Samples.Add(start);
-            }
-
-            AppendLinearSamples(stroke, start, p1);
-            AppendLinearSamples(stroke, p1, p2);
-            return;
-        }
-
-        RawPoint p0 = stroke.Samples.Count == 0 ? stroke.RawPoints[0] : stroke.Samples[^1];
-        int interpolationTimes = p1.DistanceFrom(stroke.RawPoints[^3]) switch
-        {
-            < 10 => 4,
-            < 20 => 5,
-            < 40 => 6,
-            < 60 => 8,
-            _ => 10
-        };
-        int lastIndex = completesStroke ? interpolationTimes : interpolationTimes + 1;
-        double interval = (completesStroke ? 1.0 : 0.5) / interpolationTimes;
-
-        for (int index = 0; index <= lastIndex; index++)
-        {
-            double t = index * interval;
-            double oneMinusT = 1 - t;
-            double a = oneMinusT * oneMinusT;
-            double b = 2 * t * oneMinusT;
-            double c = t * t;
-            double halfWidth = (a * p0.HalfWidth) + (b * p1.HalfWidth) + (c * p2.HalfWidth);
-
-            var sample = new RawPoint
-            (
-                new InkPoint2D
-                (
-                    (a * p0.Position.X) + (b * p1.Position.X) + (c * p2.Position.X),
-                    (a * p0.Position.Y) + (b * p1.Position.Y) + (c * p2.Position.Y)
-                ),
-                p1.Timestamp,
-                p1.RawSpeed,
-                p1.SmoothSpeed,
-                halfWidth,
-                halfWidth
-            );
-            if (stroke.Samples.Count == 0 || sample.DistanceFrom(stroke.Samples[^1]) > 0.01)
-            {
-                stroke.Samples.Add(sample);
-            }
+            // 相邻折返判定需要两个后续输入点，末尾四个跨段暂不固化。
+            AppendSplineSegment(stroke, count - 6);
         }
     }
 
-    private static void AppendLinearSamples(StrokeState stroke, RawPoint from, RawPoint to)
+    private static RawPoint GetSplineControl(IReadOnlyList<RawPoint> points, int index)
     {
-        double distance = from.DistanceFrom(to);
-        if (distance <= 0.01)
+        RawPoint point = points[index];
+        if (index == 0 || index == points.Count - 1) return point;
+
+        // 均匀三次样条在结点的偏移为二阶差分的 1/6；只补偿大的切角。
+        InkPoint2D p = point.Position;
+        double dx = (2 * p.X - points[index - 1].Position.X - points[index + 1].Position.X) / 6;
+        double dy = (2 * p.Y - points[index - 1].Position.Y - points[index + 1].Position.Y) / 6;
+        // 接近原路折返时弦方向不稳定，保留完整偏差。
+        InkPoint2D before = points[index - 1].Position;
+        InkPoint2D after = points[index + 1].Position;
+        InkPoint2D incoming = GetDirection(before, p);
+        InkPoint2D outgoing = GetDirection(p, after);
+        double alignment = Dot(incoming, outgoing);
+        double left = point.DistanceFrom(points[index - 1]);
+        double right = point.DistanceFrom(points[index + 1]);
+        if (alignment > MinimumTemplateArcAlignment)
         {
-            return;
+            InkPoint2D chord = GetDirection(before, after);
+            double along = dx * chord.X + dy * chord.Y;
+            dx -= along * chord.X;
+            dy -= along * chord.Y;
+        }
+        double deviation = Math.Sqrt(dx * dx + dy * dy);
+        const double tolerance = 6;
+        double scale = deviation > tolerance ? 1.5 * (1 - tolerance / deviation) : 0;
+        InkPoint2D control = new(p.X + scale * dx, p.Y + scale * dy);
+        double shorter = Math.Min(left, right);
+        double longer = Math.Max(left, right);
+        double turn = Cross(incoming, outgoing);
+        if (alignment <= 0.5 || shorter <= 0.01 || longer <= 2 * shorter || Math.Abs(turn) <= 1e-6)
+        {
+            return point with { Position = control };
         }
 
-        int interpolationTimes = distance switch
+        // 相邻的急折不能被长弦拖走；间距比从 2 到 4 时逐渐启用重分布。
+        double confidence = Math.Clamp(4 * (alignment - 0.5), 0, 1);
+        if (index >= 2)
         {
-            < 10 => 4,
-            < 20 => 5,
-            < 40 => 6,
-            < 60 => 8,
-            _ => 10
-        };
-        for (int index = 1; index <= interpolationTimes; index++)
+            confidence = Math.Min(confidence, 2 * Dot(GetDirection(points[index - 2].Position, before), incoming));
+        }
+        if (index + 2 < points.Count)
         {
-            double t = (double)index / interpolationTimes;
-            double halfWidth = from.HalfWidth + ((to.HalfWidth - from.HalfWidth) * t);
-            var sample = new RawPoint
-            (
-                new InkPoint2D
-                (
-                    from.Position.X + ((to.Position.X - from.Position.X) * t),
-                    from.Position.Y + ((to.Position.Y - from.Position.Y) * t)
-                ),
-                to.Timestamp,
-                to.RawSpeed,
-                to.SmoothSpeed,
-                halfWidth,
-                halfWidth
-            );
-            if (stroke.Samples.Count == 0 || sample.DistanceFrom(stroke.Samples[^1]) > 0.01)
+            confidence = Math.Min(confidence, 2 * Dot(outgoing, GetDirection(after, points[index + 2].Position)));
+        }
+        double weight = Math.Clamp(confidence, 0, 1) * Math.Min(1, longer / (2 * shorter) - 1);
+        InkPoint2D arc = RedistributeArcControl(p, incoming, left, right, turn, alignment);
+        return point with { Position = new InkPoint2D(control.X + weight * (arc.X - control.X),
+            control.Y + weight * (arc.Y - control.Y)) };
+    }
+
+    private static InkPoint2D RedistributeArcControl(InkPoint2D point, InkPoint2D incoming, double left,
+        double right, double turn, double alignment)
+    {
+        // 三点外接圆的两段半圆心角之和为转角。沿圆弧移动弧长差的四分之一，
+        // 使交替长短弦趋向等距，又不把控制点拉到弦内。
+        double leftAngle = Math.Atan2(left * turn, right + left * alignment);
+        double rightAngle = Math.Atan2(right * turn, left + right * alignment);
+        // 小弦可能靠近真实折角，位移不超过其弧长，避免被远端采样拖走。
+        double limit = Math.Min(Math.Abs(leftAngle), Math.Abs(rightAngle));
+        double halfShift = Math.Clamp((rightAngle - leftAngle) / 4, -limit, limit);
+        double shift = left * Math.Sin(halfShift) / Math.Sin(leftAngle);
+        double direction = Math.Atan2(incoming.Y, incoming.X) + leftAngle + halfShift;
+        return new InkPoint2D(point.X + shift * Math.Cos(direction), point.Y + shift * Math.Sin(direction));
+    }
+
+    private static double SecondDifference(RawPoint a, RawPoint b, RawPoint c)
+    {
+        double x = a.Position.X - 2 * b.Position.X + c.Position.X;
+        double y = a.Position.Y - 2 * b.Position.Y + c.Position.Y;
+        return Math.Sqrt(x * x + y * y);
+    }
+
+    private static void AppendSplineSegment(StrokeState stroke, int index)
+    {
+        var points = stroke.RawPoints;
+        int last = points.Count - 1;
+        RawPoint p0 = GetSplineControl(points, Math.Clamp(index, 0, last));
+        RawPoint p1 = GetSplineControl(points, Math.Clamp(index + 1, 0, last));
+        RawPoint p2 = GetSplineControl(points, Math.Clamp(index + 2, 0, last));
+        RawPoint p3 = GetSplineControl(points, Math.Clamp(index + 3, 0, last));
+        double spanLength = (p0.DistanceFrom(p1) + 4 * p1.DistanceFrom(p2) + p2.DistanceFrom(p3)) / 6;
+        // 重复端点的首尾跨段在位置与宽度上均沿直线变化，两个端点即可扫掠。
+        double curvature = Math.Max(SecondDifference(p0, p1, p2), SecondDifference(p1, p2, p3));
+        // 线段近似误差不超过 max|C''| / (8 * steps²)，目标为 0.25 DIP。
+        int steps = 1;
+        if (index != -2 && index != last - 1)
+        {
+            steps = 4;
+            while (steps < 32 && (spanLength > steps * 8 || curvature > 2 * steps * steps))
+            {
+                steps *= 2;
+            }
+        }
+        for (int i = 1; i <= steps; i++)
+        {
+            double t = (double)i / steps;
+            double u = 1 - t;
+            double t2 = t * t;
+            double t3 = t2 * t;
+            double a = u * u * u / 6;
+            double b = (4 - 6 * t2 + 3 * t3) / 6;
+            double c = (1 + 3 * t + 3 * t2 - 3 * t3) / 6;
+            double d = t3 / 6;
+            double width = a * p0.HalfWidth + b * p1.HalfWidth + c * p2.HalfWidth + d * p3.HalfWidth;
+            var position = new InkPoint2D(
+                a * p0.Position.X + b * p1.Position.X + c * p2.Position.X + d * p3.Position.X,
+                a * p0.Position.Y + b * p1.Position.Y + c * p2.Position.Y + d * p3.Position.Y);
+            RawPoint sample = p2 with { Position = position, HalfWidth = width, RawHalfWidth = width };
+            if (index == last - 1 && i == steps)
+            {
+                stroke.Samples.Add(points[last]);
+            }
+            else if (sample.DistanceFrom(stroke.Samples[^1]) > 0.01)
             {
                 stroke.Samples.Add(sample);
             }
         }
     }
 
-    private StrokeGeometry BuildGeometry(StrokeState stroke, bool completesStroke)
+    private StrokeGeometry BuildGeometry(StrokeState stroke)
     {
         if (stroke.IsTap || stroke.RawPoints.Count == 1)
         {
@@ -315,32 +332,54 @@ public sealed partial class InkBeautifier
             return new StrokeGeometry(tap, [tap]);
         }
 
-        if (stroke.RawPoints.Count == 2)
+        var samples = stroke.Samples;
+        int stableSampleCount = samples.Count;
+        int count = stroke.RawPoints.Count;
+        try
         {
-            var candidates = new List<InkPoint2D>(PenCapTemplate.Length * 2);
-            foreach (RawPoint point in stroke.RawPoints)
+            if (count >= 3)
             {
-                AddPenCap(candidates, point.Position, point.HalfWidth);
+                AppendSplineSegment(stroke, count - 5);
+            }
+            AppendSplineSegment(stroke, count - 4);
+            AppendSplineSegment(stroke, count - 3);
+            AppendSplineSegment(stroke, count - 2);
+            if (count == 2)
+            {
+                // 两点样条等宽且共线，相邻扫掠单元可合并为一个凸轮廓。
+                IReadOnlyList<InkPoint2D> shortStroke = BuildSweepCell(samples[0], samples[^1]);
+                return new StrokeGeometry(shortStroke, [shortStroke]);
             }
 
-            IReadOnlyList<InkPoint2D> shortStroke = BuildConvexHull(candidates);
-            return new StrokeGeometry(shortStroke, [shortStroke]);
+            PrepareSampleCache(stroke, samples);
+            IReadOnlyList<InkPoint2D> templateSweep = BuildTemplateSweepOutline(samples, stroke);
+            IReadOnlyList<InkPoint2D> outline = templateSweep.Count >= 3 && templateSweep.All
+            (static point =>
+                double.IsFinite(point.X) && double.IsFinite(point.Y)
+            )
+                ? templateSweep
+                : BuildNormalOffsetOutline(samples);
+            var outlines = BuildSweepCells(samples, stroke);
+            outline = RepairSampleCoverage(outline, samples, stroke.PointOverlaps);
+            return new StrokeGeometry(outline, outlines.AsReadOnly());
         }
+        finally
+        {
+            // 临时末段只用于本帧；保留与稳定样本对应的增量缓存。
+            samples.RemoveRange(stableSampleCount, samples.Count - stableSampleCount);
+            TrimPreview(stroke.CachedSamples, stableSampleCount);
+            TrimPreview(stroke.PointOverlaps, stableSampleCount);
+            TrimPreview(stroke.SegmentOverlaps, stableSampleCount - 1);
+            TrimPreview(stroke.SweepCells, stableSampleCount - 1);
+        }
+    }
 
-        IReadOnlyList<RawPoint> samples = stroke.Samples.Count > 1 ? stroke.Samples : stroke.RawPoints;
-        PrepareSampleCache(stroke, samples);
-        IReadOnlyList<InkPoint2D> templateSweep = BuildTemplateSweepOutline(samples, stroke);
-        IReadOnlyList<InkPoint2D> outline = templateSweep.Count >= 3 && templateSweep.All
-        (static point =>
-            double.IsFinite(point.X) && double.IsFinite(point.Y)
-        )
-            ? templateSweep
-            : BuildNormalOffsetOutline(samples);
-        var coverageCaps = new List<IReadOnlyList<InkPoint2D>>();
-        outline = RepairRawPointCoverage(outline, stroke.RawPoints, samples, completesStroke, stroke, coverageCaps);
-        var outlines = BuildSweepCells(samples, stroke);
-        outlines.AddRange(coverageCaps);
-        return new StrokeGeometry(outline, outlines.AsReadOnly());
+    private static void TrimPreview<T>(List<T> cache, int stableCount)
+    {
+        if (cache.Count > stableCount)
+        {
+            cache.RemoveRange(stableCount, cache.Count - stableCount);
+        }
     }
 
     private static List<IReadOnlyList<InkPoint2D>> BuildSweepCells
@@ -354,12 +393,7 @@ public sealed partial class InkBeautifier
         {
             if (index == stroke.SweepCells.Count)
             {
-                var candidates = new List<InkPoint2D>(PenCapTemplate.Length * 2);
-                AddPenCap(candidates, samples[index].Position, samples[index].HalfWidth);
-                AddPenCap(candidates, samples[index + 1].Position, samples[index + 1].HalfWidth);
-                InkPoint2D[] cell = BuildConvexHull(candidates).ToArray();
-                if (GetSignedArea(cell) < 0) Array.Reverse(cell);
-                stroke.SweepCells.Add(Array.AsReadOnly(cell));
+                stroke.SweepCells.Add(BuildSweepCell(samples[index], samples[index + 1]));
             }
 
             outlines.Add(stroke.SweepCells[index]);
@@ -368,21 +402,19 @@ public sealed partial class InkBeautifier
         return outlines;
     }
 
+    private static IReadOnlyList<InkPoint2D> BuildSweepCell(RawPoint from, RawPoint to)
+    {
+        var candidates = new List<InkPoint2D>(PenCapTemplate.Length * 2);
+        AddPenCap(candidates, from.Position, from.HalfWidth);
+        AddPenCap(candidates, to.Position, to.HalfWidth);
+        InkPoint2D[] cell = BuildConvexHull(candidates).ToArray();
+        if (GetSignedArea(cell) < 0) Array.Reverse(cell);
+        return Array.AsReadOnly(cell);
+    }
+
     private static void PrepareSampleCache(StrokeState stroke, IReadOnlyList<RawPoint> samples)
     {
-        bool invalid = stroke.CachedSamples.Count > samples.Count;
-        for (int i = 0; !invalid && i < stroke.CachedSamples.Count; i++)
-        {
-            invalid = stroke.CachedSamples[i] != samples[i];
-        }
-        if (invalid)
-        {
-            stroke.CachedSamples.Clear();
-            stroke.SegmentOverlaps.Clear();
-            stroke.PointOverlaps.Clear();
-            stroke.SweepCells.Clear();
-
-        }
+        // 已缓存的样本都是不会被后续输入改写的前缀。
         for (int i = stroke.CachedSamples.Count; i < samples.Count; i++)
         {
             stroke.CachedSamples.Add(samples[i]);
@@ -451,11 +483,11 @@ public sealed partial class InkBeautifier
             {
                 if (turn < -MinimumTemplateArcTurn)
                 {
-                    TrimOuterBoundaryAtEarlierIntersection(forwardBoundary, forwardPoint);
+                    TrimOuterBoundaryAtEarlierIntersection(forwardBoundary, forwardPoint, sample.HalfWidth);
                 }
                 else if (turn > MinimumTemplateArcTurn)
                 {
-                    TrimOuterBoundaryAtEarlierIntersection(reverseBoundary, reversePoint);
+                    TrimOuterBoundaryAtEarlierIntersection(reverseBoundary, reversePoint, sample.HalfWidth);
                 }
             }
 
@@ -464,7 +496,8 @@ public sealed partial class InkBeautifier
                 forwardBoundary,
                 reverseBoundary,
                 forwardPoint,
-                reversePoint
+                reversePoint,
+                sample.HalfWidth
             );
             previousForwardIndex = forwardIndex;
             previousReverseIndex = reverseIndex;
@@ -487,6 +520,19 @@ public sealed partial class InkBeautifier
         AppendBoundarySeam(forwardBoundary, reverseBoundary, true);
 
         RawPoint first = samples[0];
+        bool leftStart = false;
+        foreach (RawPoint sample in samples)
+        {
+            double distance = first.DistanceFrom(sample);
+            if (distance > first.HalfWidth + sample.HalfWidth)
+            {
+                leftStart = true;
+            }
+            else if (leftStart)
+            {
+                return RemoveConsecutiveDuplicates(forwardBoundary);
+            }
+        }
         AddTemplateArc
         (
             forwardBoundary,
@@ -938,7 +984,8 @@ public sealed partial class InkBeautifier
         List<InkPoint2D> forwardBoundary,
         List<InkPoint2D> reverseBoundary,
         InkPoint2D forwardPoint,
-        InkPoint2D reversePoint
+        InkPoint2D reversePoint,
+        double halfWidth
     )
     {
         int reverseIntersectionIndex = -1;
@@ -953,6 +1000,7 @@ public sealed partial class InkBeautifier
                                      reverseBoundary,
                                      forwardBoundaryEnd = forwardBoundary[^1],
                                      forwardPoint,
+                                     halfWidth,
                                      out reverseIntersectionIndex,
                                      out forwardIntersection
                                  );
@@ -962,6 +1010,7 @@ public sealed partial class InkBeautifier
                                      forwardBoundary,
                                      reverseBoundaryEnd = reverseBoundary[^1],
                                      reversePoint,
+                                     halfWidth,
                                      out forwardIntersectionIndex,
                                      out reverseIntersection
                                  );
@@ -988,14 +1037,29 @@ public sealed partial class InkBeautifier
         AppendBoundaryPoint(reverseBoundary, reversePoint);
     }
 
+    private static int GetLocalBoundaryStart(IReadOnlyList<InkPoint2D> boundary, double halfWidth)
+    {
+        // 以笔尖绕行四周的弧长划分近邻，不随样条的细分次数变化。
+        double remaining = 4 * Math.Tau * halfWidth;
+        int i = boundary.Count - 1;
+        while (i > 0 && remaining > 0)
+        {
+            remaining -= InkPoint2D.Distance(boundary[i], boundary[i - 1]);
+            i--;
+        }
+        return i;
+    }
+
     private static void TrimOuterBoundaryAtEarlierIntersection
     (
         List<InkPoint2D> boundary,
-        InkPoint2D nextPoint
+        InkPoint2D nextPoint,
+        double halfWidth
     )
     {
         int boundaryCount = boundary.Count;
-        if (boundaryCount <= PenCapTemplate.Length + 2)
+        int lastIndex = GetLocalBoundaryStart(boundary, halfWidth) - 1;
+        if (lastIndex < 0)
         {
             return;
         }
@@ -1007,7 +1071,6 @@ public sealed partial class InkBeautifier
         double segmentMaxY = Math.Max(segmentStart.Y, nextPoint.Y);
         double segmentX = nextPoint.X - segmentStart.X;
         double segmentY = nextPoint.Y - segmentStart.Y;
-        int lastIndex = boundaryCount - PenCapTemplate.Length - 2;
         int intersectionIndex = -1;
         InkPoint2D nearestIntersection = default;
         double nearestDistanceSquared = double.PositiveInfinity;
@@ -1058,12 +1121,13 @@ public sealed partial class InkBeautifier
         IReadOnlyList<InkPoint2D> boundary,
         InkPoint2D segmentStart,
         InkPoint2D segmentEnd,
+        double halfWidth,
         out int intersectionIndex,
         out InkPoint2D intersection
     )
     {
         int boundaryCount = boundary.Count;
-        int firstIndex = Math.Max(0, boundaryCount - PenCapTemplate.Length - 1);
+        int firstIndex = GetLocalBoundaryStart(boundary, halfWidth);
         intersectionIndex = -1;
         intersection = default;
         double nearestDistanceSquared = double.PositiveInfinity;
@@ -1507,50 +1571,51 @@ public sealed partial class InkBeautifier
         }
     }
 
-    private static IReadOnlyList<InkPoint2D> RepairRawPointCoverage
+    private static IReadOnlyList<InkPoint2D> RepairSampleCoverage
     (
         IReadOnlyList<InkPoint2D> outline,
-        IReadOnlyList<RawPoint> rawPoints,
         IReadOnlyList<RawPoint> samples,
-        bool completesStroke,
-        StrokeState stroke,
-        List<IReadOnlyList<InkPoint2D>> coverageCaps
+        IReadOnlyList<bool> overlaps
     )
     {
         List<InkPoint2D>? repairedOutline = null;
         double outlineArea = GetSignedArea(outline);
         var coverage = new CoverageIndex(outline);
-
-        for (int rawPointIndex = 0; rawPointIndex < rawPoints.Count; rawPointIndex++)
+        var repairs = new List<(RawPoint Sample, IReadOnlyList<InkPoint2D> Cap)>();
+        for (int i = 1; i < samples.Count; i++)
         {
-            RawPoint rawPoint = rawPoints[rawPointIndex];
-            IReadOnlyList<InkPoint2D> currentOutline = coverage;
-            bool checkInterior = rawPointIndex >= 2 && OverlapsEarlierSweepAtPoint(rawPoints, rawPointIndex);
-            if (IsPenCapInteriorFilled(currentOutline, rawPoint, checkInterior))
+            RawPoint sample = samples[i];
+            if (!overlaps[i] || IsFilledByNonZeroWinding(coverage, sample.Position))
             {
                 continue;
             }
 
-            AppendCoveragePenCap(outline, outlineArea, rawPoint.Position, rawPoint.HalfWidth, coverageCaps, ref repairedOutline);
-            coverage = new CoverageIndex(repairedOutline ?? outline);
-        }
-
-        if (completesStroke && rawPoints.Count >= 10)
-        {
-            for (int sampleIndex = 2; sampleIndex < samples.Count; sampleIndex++)
+            bool alreadyRepaired = false;
+            foreach (var (center, cap) in repairs)
             {
-                RawPoint sample = samples[sampleIndex];
-                if (!stroke.PointOverlaps[sampleIndex])
+                if (Math.Abs(sample.Position.X - center.Position.X) <= center.HalfWidth &&
+                    Math.Abs(sample.Position.Y - center.Position.Y) <= center.HalfWidth &&
+                    IsFilledByNonZeroWinding(cap, sample.Position))
                 {
-                    continue;
-                }
-
-                IReadOnlyList<InkPoint2D> currentOutline = coverage;
-                if (!IsFilledByNonZeroWinding(currentOutline, sample.Position))
-                {
-                    AppendCoveragePenCap(outline, outlineArea, sample.Position, sample.HalfWidth, coverageCaps, ref repairedOutline);
+                    alreadyRepaired = true;
                     break;
                 }
+            }
+
+            if (!alreadyRepaired)
+            {
+                double spacing = sample.DistanceFrom(samples[i - 1]);
+                if (i + 1 < samples.Count)
+                {
+                    spacing = Math.Min(spacing, sample.DistanceFrom(samples[i + 1]));
+                }
+                // 兼容轮廓只修补中心，不让补丁在相邻采样间堆叠。
+                // 模板纵向最大偏移约为 0.8，限制补丁纵向偏移至约半个 DIP。
+                const double maxRepairRadius = 0.5 / 0.8;
+                double radius = Math.Min(sample.HalfWidth, Math.Min(spacing / 2, maxRepairRadius));
+                IReadOnlyList<InkPoint2D> cap = PlacePenCap(sample.Position, radius);
+                AppendCoveragePenCap(outline, outlineArea, cap, ref repairedOutline);
+                repairs.Add((sample, cap));
             }
         }
 
@@ -1561,9 +1626,7 @@ public sealed partial class InkBeautifier
     (
         IReadOnlyList<InkPoint2D> outline,
         double outlineArea,
-        InkPoint2D position,
-        double halfWidth,
-        List<IReadOnlyList<InkPoint2D>> coverageCaps,
+        IReadOnlyList<InkPoint2D> penCap,
         ref List<InkPoint2D>? repairedOutline
     )
     {
@@ -1573,11 +1636,7 @@ public sealed partial class InkBeautifier
             repairedOutline.AddRange(outline);
         }
 
-        InkPoint2D[] cap = PlacePenCap(position, halfWidth).ToArray();
-        if (GetSignedArea(cap) < 0) Array.Reverse(cap);
-        IReadOnlyList<InkPoint2D> penCap = Array.AsReadOnly(cap);
-        // 渲染使用独立同向闭环；桥接边只为兼容单一 Outline 保留。
-        coverageCaps.Add(penCap);
+        // 扫掠单元已包含此笔帽，桥接边只用于修复兼容轮廓。
         bool reversePenCap = Math.Sign(GetSignedArea(penCap)) != Math.Sign(outlineArea);
         InkPoint2D bridgeStart = repairedOutline[0];
         InkPoint2D penCapStart = reversePenCap ? penCap[^1] : penCap[0];
@@ -1601,46 +1660,6 @@ public sealed partial class InkBeautifier
 
         repairedOutline.Add(penCapStart);
         repairedOutline.Add(bridgeStart);
-    }
-
-    private static bool IsPenCapInteriorFilled
-    (
-        IReadOnlyList<InkPoint2D> outline,
-        RawPoint sample,
-        bool checkInterior
-    )
-    {
-        if (!IsFilledByNonZeroWinding(outline, sample.Position))
-        {
-            return false;
-        }
-
-        if (!checkInterior)
-        {
-            return true;
-        }
-
-        double interiorRadius = sample.HalfWidth * 0.25;
-        return IsFilledByNonZeroWinding
-               (
-                   outline,
-                   new InkPoint2D(sample.Position.X + interiorRadius, sample.Position.Y)
-               ) &&
-               IsFilledByNonZeroWinding
-               (
-                   outline,
-                   new InkPoint2D(sample.Position.X - interiorRadius, sample.Position.Y)
-               ) &&
-               IsFilledByNonZeroWinding
-               (
-                   outline,
-                   new InkPoint2D(sample.Position.X, sample.Position.Y + interiorRadius)
-               ) &&
-               IsFilledByNonZeroWinding
-               (
-                   outline,
-                   new InkPoint2D(sample.Position.X, sample.Position.Y - interiorRadius)
-               );
     }
 
     private static bool IsFilledByNonZeroWinding
