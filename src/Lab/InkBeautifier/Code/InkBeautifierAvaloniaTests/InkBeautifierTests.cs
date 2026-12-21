@@ -11,6 +11,49 @@ namespace InkBeautifierAvaloniaTests;
 [TestClass]
 public sealed class InkBeautifierTests
 {
+    /// <summary>稀疏圆弧在输入点和弦中点方向上的外径应接近，避免退化为内接多边形。</summary>
+    [TestMethod]
+    [DataRow(2.0)]
+    [DataRow(12.0)]
+    public void WhenSparseCircleIsDrawnThenArcRemainsRound(double width)
+    {
+        var beautifier = new InkBeautifier(new InkBeautifierOptions { MaximumWidth = width, VelocityResponse = 0 });
+        const double step = Math.PI / 6;
+        beautifier.Process(Point(100, 0, 0, InkPointerStatus.Down));
+        for (int i = 1; i < 12; i++)
+        {
+            beautifier.Process(Point(100 * Math.Cos(i * step), 100 * Math.Sin(i * step), i * 10, InkPointerStatus.Move));
+        }
+
+        InkBeautifierResult result = beautifier.Process(Point(100, 0, 120, InkPointerStatus.Up));
+        var vertices = result.Outlines.SelectMany(cell => cell).ToArray();
+        double Support(double angle) => vertices.Max(p => p.X * Math.Cos(angle) + p.Y * Math.Sin(angle));
+        double ripple = Enumerable.Range(3, 6).Max(i => Math.Abs(
+            (Support(i * step) + Support((i + 1) * step)) / 2 - Support((i + 0.5) * step)));
+
+        Assert.IsLessThan(1.0, ripple);
+    }
+
+    /// <summary>同一圆弧交替使用长短弦采样时，不应随书写速度出现周期性扁平。</summary>
+    [TestMethod]
+    public void WhenArcSpacingAlternatesThenOuterRadiusStaysConsistent()
+    {
+        var beautifier = new InkBeautifier(new InkBeautifierOptions { MaximumWidth = 2, VelocityResponse = 0 });
+        beautifier.Process(Point(150, 0, 0, InkPointerStatus.Down));
+        for (int i = 1; i < 16; i++)
+        {
+            double angle = (i * 22.5 + (i % 2) * 15) * Math.PI / 180;
+            beautifier.Process(Point(150 * Math.Cos(angle), 150 * Math.Sin(angle), i * 10, InkPointerStatus.Move));
+        }
+
+        InkBeautifierResult result = beautifier.Process(Point(150, 0, 160, InkPointerStatus.Up));
+        var vertices = result.Outlines.SelectMany(cell => cell).ToArray();
+        double[] radii = Enumerable.Range(90, 181).Select(degrees => degrees * Math.PI / 180)
+            .Select(angle => vertices.Max(p => p.X * Math.Cos(angle) + p.Y * Math.Sin(angle))).ToArray();
+
+        Assert.IsLessThan(2.0, radii.Max() - radii.Min());
+    }
+
     [TestMethod]
     public void WhenDownIsProcessedThenNoOutlineIsProduced()
     {
