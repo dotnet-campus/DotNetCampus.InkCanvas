@@ -162,7 +162,7 @@ public sealed class InkCanvasRenderingTests
             bitmap.Render(canvas);
             PixelBuffer pixelBuffer = ReadPixels(bitmap);
 
-            AssertInkNearHistoricalHole(replay, pixelBuffer, 578, 337);
+            Assert.IsTrue(IsInkPixel(pixelBuffer.Pixels, (337 * pixelBuffer.Stride) + (578 * 4)));
         }
         finally
         {
@@ -194,23 +194,12 @@ public sealed class InkCanvasRenderingTests
             bitmap.Render(canvas);
             PixelBuffer pixelBuffer = ReadPixels(bitmap);
 
-            AssertInkNearHistoricalHole(replay, pixelBuffer, 754, 128);
+            Assert.IsTrue(IsInkPixel(pixelBuffer.Pixels, (128 * pixelBuffer.Stride) + (754 * 4)));
         }
         finally
         {
             window.Close();
         }
-    }
-
-    // 历史洞像素可能离笔迹中心线数个像素；改为断言离它最近的已接受采样点处有墨，保留“交叉处不漏填”的回归意图。
-    private static void AssertInkNearHistoricalHole(DeviceInkReplay replay, PixelBuffer pixelBuffer, int holeX, int holeY)
-    {
-        (int x, int y) = replay.AcceptedStrokes
-            .SelectMany(stroke => stroke)
-            .Select(point => replay.Transform.ToPixel(point))
-            .OrderBy(pixel => Math.Pow(pixel.X - holeX, 2) + Math.Pow(pixel.Y - holeY, 2))
-            .First();
-        Assert.IsTrue(ContainsInkNear(pixelBuffer, x, y, 2), $"No ink at accepted input ({x},{y}) near historical hole ({holeX},{holeY}).");
     }
 
     [TestMethod]

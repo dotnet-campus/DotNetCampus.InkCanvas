@@ -47,12 +47,12 @@ public sealed partial class InkBeautifier
         int previousCount = stroke.RawPoints.Count;
         bool accepted = TryAddPoint(stroke, input);
         bool completed = input.Status == InkPointerStatus.Up;
-        if (accepted || completed)
+        if (stroke.RawPoints.Count > previousCount)
         {
-            AppendBezierSamples(stroke, completed, stroke.RawPoints.Count > previousCount);
+            AppendStableSplineSamples(stroke);
         }
         StrokeGeometry geometry = accepted || completed
-            ? BuildGeometry(stroke, completed)
+            ? BuildGeometry(stroke)
             : new StrokeGeometry(stroke.Outline, stroke.Outlines);
         stroke.Outline = geometry.Outline;
         stroke.Outlines = geometry.Outlines;
